@@ -27,6 +27,7 @@ struct Scenario {
   uint32_t buffer_ms = 2500;
   bool output_reports = true;
   double seek_at_s = 0;             // Flush and jump in the timeline at this time
+  double silence_after_seek_s = 0;  // The sender goes on with this much silence, as in a pause
   bool flush_after_record = false;  // Like pyatv: a FLUSH after RECORD, before any audio
   bool sync_before_record = false;  // Like pyatv: the first sync packet comes before RECORD
   int lost_first_syncs = 0;         // The first sync packets after RECORD never arrive
@@ -54,7 +55,7 @@ static const uint32_t SENDER_IP = ipv4(10, 0, 0, 2);
 
 struct Sim : Transport {
   explicit Sim(const Scenario &scenario)
-      : sc(scenario), sink(SAMPLE_RATE / 2), receiver(make_config(scenario), crypto, *this, sink, nullptr) {}
+      : sc(scenario), sink(SAMPLE_RATE / 2), receiver(make_config(scenario), crypto, *this, sink, &listener) {}
 
   static ReceiverConfig make_config(const Scenario &scenario) {
     ReceiverConfig config;
@@ -141,9 +142,11 @@ struct Sim : Transport {
   void sender_tick() {
     const int64_t now_remote = this->sender_ns(this->now_us);
     while (now_remote >= this->next_send_remote_ns) {
+      const bool silent = static_cast<int32_t>(this->next_rtp - this->sound_rtp) < 0;
       if (!this->lost()) {
         this->deliver(this->now_us + this->net_delay_us(), UdpChannel::AUDIO,
-                      rtp_packet(0x60, this->next_seq, this->next_rtp, marked_pcm(this->next_rtp)));
+                      rtp_packet(0x60, this->next_seq, this->next_rtp,
+                                 silent ? std::vector<uint8_t>(FRAMES_PER_PACKET * 4) : marked_pcm(this->next_rtp)));
       }
       this->next_seq++;
       this->next_rtp += FRAMES_PER_PACKET;
@@ -228,6 +231,9 @@ struct Sim : Transport {
     this->rtsp("FLUSH", "RTP-Info: seq=" + std::to_string(this->next_seq) + ";rtptime=0\r\n");
     this->base_rtp = this->next_rtp + SAMPLE_RATE * 30;
     this->next_rtp = this->base_rtp;
+    const auto silent_packets =
+        static_cast<uint32_t>(this->sc.silence_after_seek_s * SAMPLE_RATE / static_cast<double>(FRAMES_PER_PACKET));
+    this->sound_rtp = this->base_rtp + silent_packets * FRAMES_PER_PACKET;
     this->base_ntp = this->sender_ns(this->now_us) + 200000000;
     this->next_send_remote_ns = this->base_ntp;
     this->next_sync_remote_ns = this->base_ntp;
@@ -276,11 +282,14 @@ struct Sim : Transport {
       if (this->sc.seek_at_s > 0 && !seeked && this->now_us - start > this->sc.seek_at_s * 1e6) {
         seeked = true;
         this->seek();
-        this->measure_from_us = this->now_us + 4000000;
+        CHECK(this->listener.last_state() == SessionState::PAUSED);
+        this->measure_from_us = this->now_us + 4000000 + static_cast<int64_t>(this->sc.silence_after_seek_s * 1e6);
       }
       if (this->now_us >= next_poll) {
         next_poll = this->now_us + 10000;
         this->receiver.poll(this->now_us);
+        if (seeked && this->resumed_us == 0 && this->listener.last_state() == SessionState::PLAYING)
+          this->resumed_us = this->now_us;
       }
     }
   }
@@ -301,6 +310,17 @@ struct Sim : Transport {
     CHECK(silence <= this->sc.max_silence_percent);
     CHECK(this->discontinuities <= this->sc.max_discontinuities);
     CHECK(stats.late_packets <= this->sc.max_late_packets);
+    if (this->sc.seek_at_s > 0) {
+      // The session plays again when the first sound is heard. Without synchronization that is not known, so it
+      // plays again when the sound arrives.
+      const int64_t heard_us = this->local_us_for_sender(this->due_remote_ns(this->sound_rtp));
+      const int64_t sent_us = heard_us - (SENDER_LATENCY + 11025) * 1000000LL / SAMPLE_RATE;
+      const int64_t expected_us = this->sc.expect_synced ? heard_us : sent_us;
+      std::printf("%-26s plays again %.1f ms after the sound is %s\n", "",
+                  static_cast<double>(this->resumed_us - expected_us) / 1000.0,
+                  this->sc.expect_synced ? "due" : "sent");
+      CHECK(this->resumed_us > expected_us - 10000 && this->resumed_us < expected_us + 50000);
+    }
     if (this->sc.expect_synced) {
       CHECK(std::fabs(mean) <= this->sc.max_mean_error_ms);
       CHECK(this->max_abs_error <= this->sc.max_abs_error_ms);
@@ -311,6 +331,7 @@ struct Sim : Transport {
   std::mt19937 rng{1234};
   NoCrypto crypto;
   FakeSink sink;
+  RecordingListener listener;
   Receiver receiver;
   std::multimap<int64_t, std::function<void()>> events;
   int64_t now_us{1000000};
@@ -321,6 +342,8 @@ struct Sim : Transport {
   uint32_t base_rtp{RTP0};
   uint16_t next_seq{500};
   uint32_t next_rtp{RTP0};
+  uint32_t sound_rtp{RTP0};  // What the sender sends before it is silence
+  int64_t resumed_us{0};     // When the session played again after the seek
   int64_t next_send_remote_ns{0};
   int64_t next_sync_remote_ns{0};
   int syncs_sent{0};
@@ -389,6 +412,15 @@ int main(int argc, char **argv) {
                        .max_discontinuities = 10});
   scenarios.push_back({.name = "large clock drift", .sender_ppm = 150, .output_ppm = -150, .max_mean_error_ms = 7.0});
   scenarios.push_back({.name = "seek", .loss = 0.01, .jitter_ms = 3, .seek_at_s = 30});
+  // A pause during which the sender goes on sending silence
+  scenarios.push_back({.name = "pause", .jitter_ms = 3, .seek_at_s = 30, .silence_after_seek_s = 3});
+  scenarios.push_back({.name = "pause (unsynced)",
+                       .jitter_ms = 3,
+                       .buffer_ms = 500,
+                       .seek_at_s = 30,
+                       .silence_after_seek_s = 3,
+                       .expect_synced = false,
+                       .max_discontinuities = 5});
   // The sender's clock arrives only after 2 s, when the first packets are already due: those are dropped, the
   // rest plays in sync
   scenarios.push_back({.name = "early flush, syncs lost", .flush_after_record = true, .lost_first_syncs = 2});

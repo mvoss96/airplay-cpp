@@ -471,6 +471,7 @@ static void test_control() {
   f.udp(UdpChannel::AUDIO, rtp_packet(0x60, 20, 7040, std::vector<uint8_t>(1408, 0)));  // Silence
   CHECK(f.listener.last_state() == SessionState::PAUSED);
   f.udp(UdpChannel::AUDIO, rtp_packet(0x60, 21, 7392, marked_pcm(7392)));
+  f.run(1000);
   CHECK(f.listener.last_state() == SessionState::PLAYING);
 
   // A sender that stops sending shows as paused after 10 s

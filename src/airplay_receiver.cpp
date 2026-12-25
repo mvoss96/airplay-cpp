@@ -1519,6 +1519,7 @@ void Receiver::set_session_state_(SessionState state) {
   if (this->session_state_ == state)
     return;
   this->session_state_ = state;
+  this->resume_pending_ = false;
   this->expected_playing_ = -1;
   if (this->airplay2_)
     this->update_status_flags_();
@@ -1527,6 +1528,21 @@ void Receiver::set_session_state_(SessionState state) {
   this->update_controllers_();
   if (this->listener_ != nullptr)
     this->listener_->on_session_state(state);
+}
+
+void Receiver::update_resume_(int64_t now_us) {
+  if (!this->resume_pending_ || !this->audio_active_)
+    return;
+  // Without synchronization the time at which a packet is heard is unknown. Held audio is never heard, but shows that
+  // the sender plays again.
+  if (this->synced_ && !this->audio_held_) {
+    int64_t due_us;
+    if (!this->rtp_to_local_us_(this->resume_rtp_, &due_us))
+      return;  // No sync packet since the pause; playback waits for it too, or goes on unsynchronized
+    if (due_us > now_us && due_us - now_us <= MAX_TIMELINE_ERROR_US)
+      return;
+  }
+  this->set_session_state_(SessionState::PLAYING);
 }
 
 void Receiver::update_sender_address_() {
@@ -1613,6 +1629,7 @@ void Receiver::flush_(bool have_seq, uint16_t seq) {
 }
 
 void Receiver::reset_playback_() {
+  this->resume_pending_ = false;
   for (uint32_t i = 0; i < this->slot_count_; i++) {
     this->slots_[i].valid = false;
     this->slots_[i].missing_since_ms = 0;
@@ -1889,12 +1906,11 @@ void Receiver::handle_audio_packet_timed_(const uint8_t *header, const uint8_t *
     this->highest_seq_ = seq;
   }
 
-  // Leave the paused state when real audio arrives. iOS sends silence for a moment after a pause.
-  if (this->session_state_ == SessionState::PAUSED) {
+  // Real audio ends the paused state once it is heard. iOS sends silence for a moment after a pause.
+  if (this->session_state_ == SessionState::PAUSED && !this->resume_pending_) {
     const int16_t *samples = slot.samples;
-    const bool audible = std::any_of(samples, samples + frames * NUM_CHANNELS, [](int16_t s) { return s != 0; });
-    if (audible)
-      this->set_session_state_(SessionState::PLAYING);
+    this->resume_pending_ = std::any_of(samples, samples + frames * NUM_CHANNELS, [](int16_t s) { return s != 0; });
+    this->resume_rtp_ = rtp;
   }
 }
 
@@ -2305,8 +2321,9 @@ void Receiver::poll(int64_t now_us) {
     this->controllers_stale_ = false;
     this->update_controllers_();
   }
+  this->update_resume_(now_us);
   static constexpr uint32_t EXPECTED_STATE_MS = 2000;
-  if (this->expected_playing_ >= 0 && now_ms - this->expected_at_ms_ >= EXPECTED_STATE_MS) {
+  if (this->expected_playing_ >= 0 && !this->resume_pending_ && now_ms - this->expected_at_ms_ >= EXPECTED_STATE_MS) {
     this->expected_playing_ = -1;  // The sender did not follow: the controllers see how it is
     this->update_controllers_();
   }
