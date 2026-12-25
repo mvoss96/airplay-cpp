@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.10.1
 
 - After a pause the session plays again (`SessionState::PLAYING`) when the first sound is heard, not when it arrives,
   which is the sender's latency earlier: a position counted from the state no longer runs ahead of the sound.
