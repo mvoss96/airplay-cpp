@@ -1522,7 +1522,14 @@ bool Receiver::cover_info_(mrp::Cover *cover, char *identifier, bool with_data) 
   return true;
 }
 
-mrp::NowPlaying Receiver::now_playing_info_(uint32_t now_ms) const {
+uint32_t Receiver::track_position_ms_() const {
+  uint32_t position = this->progress_position_ms_;
+  if (this->session_state_ == SessionState::PLAYING)
+    position += this->poll_ms_ - this->progress_at_ms_;
+  return std::min(position, this->progress_duration_ms_);
+}
+
+mrp::NowPlaying Receiver::now_playing_info_() const {
   mrp::NowPlaying now{};
   now.title = this->now_playing_.title;
   now.artist = this->now_playing_.artist;
@@ -1531,12 +1538,8 @@ mrp::NowPlaying Receiver::now_playing_info_(uint32_t now_ms) const {
   now.playing =
       this->expected_playing_ >= 0 ? this->expected_playing_ == 1 : this->session_state_ == SessionState::PLAYING;
   if (this->progress_duration_ms_ != 0) {
-    uint32_t position = this->progress_position_ms_;
-    if (now.playing)
-      position += now_ms - this->progress_at_ms_;
-    position = std::min(position, this->progress_duration_ms_);
     now.duration_s = this->progress_duration_ms_ / 1000.0;
-    now.elapsed_s = position / 1000.0;
+    now.elapsed_s = this->track_position_ms_() / 1000.0;
   }
   return now;
 }
@@ -1570,8 +1573,7 @@ bool Receiver::answer_controller_(Connection &controller, uint32_t stream_id, co
   if (count == 0)
     return false;
   controller.remote_answered = true;
-  const uint32_t now_ms = this->poll_ms_;
-  const mrp::NowPlaying now = this->now_playing_info_(now_ms);
+  const mrp::NowPlaying now = this->now_playing_info_();
   mrp::Cover cover{};
   char cover_id[12];
   const bool cover_known = this->cover_info_(&cover, cover_id, false);
@@ -1666,8 +1668,13 @@ bool Receiver::answer_controller_(Connection &controller, uint32_t stream_id, co
           default:
             known = false;
         }
+        // What a play/pause key stands for. While sound is on its way the sender plays already, though not heard yet.
+        const bool playing = now.playing || (this->expected_playing_ < 0 && this->resume_pending_);
+        const SenderCommand resolved = command != SenderCommand::SENDER_COMMAND_PLAY_PAUSE ? command
+                                       : playing ? SenderCommand::SENDER_COMMAND_PAUSE
+                                                 : SenderCommand::SENDER_COMMAND_PLAY;
         const bool passed = known && (this->request_sender_command(command) ||
-                                      (this->listener_ != nullptr && this->listener_->on_sender_command(command)));
+                                      (this->listener_ != nullptr && this->listener_->on_sender_command(resolved)));
         AIRPLAY_LOGI("Remote control stream %" PRIu32 ": command %" PRIu32 " %s", stream_id, request.command,
                      passed  ? "passed on to the sender"
                      : known ? "not passed on, the sender does not answer"
@@ -1679,11 +1686,8 @@ bool Receiver::answer_controller_(Connection &controller, uint32_t stream_id, co
         if (passed && command != SenderCommand::SENDER_COMMAND_NEXT &&
             command != SenderCommand::SENDER_COMMAND_PREVIOUS) {
           // The controllers show the new state at once, not only once the sender has faded out
-          this->expected_playing_ = command == SenderCommand::SENDER_COMMAND_PLAY    ? 1
-                                    : command == SenderCommand::SENDER_COMMAND_PAUSE ? 0
-                                    : now.playing                                    ? 0
-                                                                                     : 1;
-          this->expected_at_ms_ = now_ms;
+          this->expected_playing_ = resolved == SenderCommand::SENDER_COMMAND_PLAY ? 1 : 0;
+          this->expected_at_ms_ = this->poll_ms_;
           pending_update = true;
         }
         break;
@@ -1707,8 +1711,8 @@ bool Receiver::send_cover_state_(Connection &controller, uint32_t stream_id, con
     return false;
   char id[37];
   this->make_message_id_(id);
-  const size_t start = mrp::write_state(this->mrp_buffer_, sizeof(this->mrp_buffer_), reply_to, id,
-                                        this->now_playing_info_(this->poll_ms_), &cover);
+  const size_t start =
+      mrp::write_state(this->mrp_buffer_, sizeof(this->mrp_buffer_), reply_to, id, this->now_playing_info_(), &cover);
   if (start == 0)
     return false;
   // A binary property list {params: {data: <messages>}}, as iOS sends it, with the data's length known up front
@@ -1794,18 +1798,16 @@ void Receiver::send_waiting_cover_() {
     const bool cover_known = this->cover_info_(&cover, cover_id, false);
     char id[37];
     this->make_message_id_(id);
-    this->send_to_controller_(
-        c, stream_id,
-        mrp::write_state(this->mrp_buffer_, sizeof(this->mrp_buffer_), c.cover_wanted_reply, id,
-                         this->now_playing_info_(this->poll_ms_), cover_known ? &cover : nullptr));
+    this->send_to_controller_(c, stream_id,
+                              mrp::write_state(this->mrp_buffer_, sizeof(this->mrp_buffer_), c.cover_wanted_reply, id,
+                                               this->now_playing_info_(), cover_known ? &cover : nullptr));
   }
 }
 
 void Receiver::update_controllers_() {
   if (this->session_owner_ == NO_CONNECTION || this->connections_[this->session_owner_].sender_answers_remote)
     return;
-  const uint32_t now_ms = this->poll_ms_;
-  const mrp::NowPlaying now = this->now_playing_info_(now_ms);
+  const mrp::NowPlaying now = this->now_playing_info_();
   mrp::Cover cover{};
   char cover_id[12];
   const bool cover_known = this->cover_info_(&cover, cover_id, false);

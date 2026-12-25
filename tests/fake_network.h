@@ -120,9 +120,14 @@ class RecordingListener : public Listener {
     this->progress = value;
     this->progress_count++;
   }
+  bool on_sender_command(SenderCommand command) override {
+    this->commands.push_back(command);
+    return true;
+  }
   SessionState last_state() const { return this->states.empty() ? SessionState::NONE : this->states.back(); }
 
   std::vector<SessionState> states;
+  std::vector<SenderCommand> commands;
   std::vector<float> volumes;
   std::vector<bool> mutes;
   Metadata metadata{};

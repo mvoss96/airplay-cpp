@@ -1347,7 +1347,7 @@ void Receiver::handle_progress_(const char *value, uint32_t now_ms) {
                progress.duration_ms / 1000 % 60, start, current, finish);
   this->progress_position_ms_ = progress.position_ms;
   this->progress_duration_ms_ = progress.duration_ms;
-  this->progress_at_ms_ = now_ms;
+  this->progress_at_ms_ = this->poll_ms_;
   this->update_controllers_();
   if (this->listener_ != nullptr)
     this->listener_->on_progress(progress);
@@ -1518,6 +1518,8 @@ void Receiver::end_session_(uint32_t keep_address) {
 void Receiver::set_session_state_(SessionState state) {
   if (this->session_state_ == state)
     return;
+  this->progress_position_ms_ = this->track_position_ms_();
+  this->progress_at_ms_ = this->poll_ms_;
   this->session_state_ = state;
   this->resume_pending_ = false;
   this->expected_playing_ = -1;
