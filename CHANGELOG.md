@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- After a pause the session plays again (`SessionState::PLAYING`) when the first sound is heard, not when it arrives,
+  which is the sender's latency earlier: a position counted from the state no longer runs ahead of the sound.
+  Unsynchronized playback and held audio still play again on arrival.
+
 ## v0.10.0
 
 - iTunes for Windows plays to the AirPlay 2 receiver itself: with AirPlay 2 the `_raop` service offers FairPlay

@@ -30,7 +30,7 @@ inline constexpr size_t SENDER_NAME_SIZE = 64;
 enum class SessionState : uint8_t {
   NONE = 0,  // No sender is streaming
   PLAYING,
-  PAUSED,
+  PAUSED,  // Until sound is heard again, which is the sender's latency later than it arrives
 };
 
 /// Track details sent by the sender

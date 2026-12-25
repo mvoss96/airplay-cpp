@@ -574,6 +574,8 @@ class Receiver {
   /// Starts the clock exchange over, for a sender of another device
   void restart_clock_();
   void set_session_state_(SessionState state);
+  /// Leaves the paused state once the first sound after the pause is heard
+  void update_resume_(int64_t now_us);
   void close_udp_();
 
   // Audio
@@ -781,6 +783,8 @@ class Receiver {
   Connection connections_[MAX_CONNECTIONS];
   uint8_t session_owner_{NO_CONNECTION};
   SessionState session_state_{SessionState::NONE};
+  bool resume_pending_{false};  // Paused, but sound arrived that is not heard yet
+  uint32_t resume_rtp_{0};      // The first packet with that sound
   RemoteTarget remote_target_{};
   bool airplay_muted_{false};
   float airplay_volume_{-15.0f};
