@@ -5,6 +5,11 @@
 - After a pause the session plays again (`SessionState::PLAYING`) when the first sound is heard, not when it arrives,
   which is the sender's latency earlier: a position counted from the state no longer runs ahead of the sound.
   Unsynchronized playback and held audio still play again on arrival.
+- Controllers (the Home app's tile) see the track position stand still during a pause and go on from there. It fell back
+  to the sender's last progress during the pause and included the length of the pause afterwards. At the start of a
+  track it no longer shows the end of the track for a moment.
+- A controller's play/pause key means pause as soon as sound is on its way after a pause, and
+  `Listener::on_sender_command()` gets it as the command it stands for, play or pause.
 
 ## v0.10.0
 

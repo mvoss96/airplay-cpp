@@ -124,7 +124,8 @@ class Listener {
   /// reaches such senders.
   virtual void on_event_channel_silent() {}
   /// A controller (the Home app's tile) asks for a command that the sender cannot take on its event connection
-  /// (Music Assistant): passed on another way, e.g. remote control (DACP). @return true if passed on
+  /// (Music Assistant): passed on another way, e.g. remote control (DACP). A play/pause key arrives as the command it
+  /// stands for, play or pause. @return true if passed on
   virtual bool on_sender_command(SenderCommand /*command*/) { return false; }
   /// Name of the device that owns the session, as it calls itself (e.g. "Kitchen iPad"); empty when the sender
   /// sends none or no session is active. UTF-8, at most SENDER_NAME_SIZE - 1 bytes.
@@ -507,7 +508,9 @@ class Receiver {
   /// Sends one MediaRemote message (in mrp_buffer_) on a controller's stream
   bool send_to_controller_(const Connection &controller, uint32_t stream_id, size_t length);
   /// What plays now, for answering controllers (it points into the receiver's own copies)
-  mrp::NowPlaying now_playing_info_(uint32_t now_ms) const;
+  mrp::NowPlaying now_playing_info_() const;
+  /// Position in the current track, which advances only while the session plays
+  uint32_t track_position_ms_() const;
   /// Tells the controllers that are answered here what plays now
   void update_controllers_();
   void make_message_id_(char *id);
@@ -693,7 +696,7 @@ class Receiver {
   void send_cover_piece_(bool all);
   uint32_t progress_position_ms_{0};
   uint32_t progress_duration_ms_{0};
-  uint32_t progress_at_ms_{0};
+  uint32_t progress_at_ms_{0};  // When it was at that position, in the time of poll_ms_
   // After a play or pause from a controller: what the controllers are shown until the sender's state follows (a Mac
   // fades out first), and since when. -1 for none.
   int8_t expected_playing_{-1};

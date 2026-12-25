@@ -28,6 +28,7 @@ struct Scenario {
   bool output_reports = true;
   double seek_at_s = 0;             // Flush and jump in the timeline at this time
   double silence_after_seek_s = 0;  // The sender goes on with this much silence, as in a pause
+  bool controllers = false;         // With what the receiver answers controllers from: AirPlay 2 and the progress
   bool flush_after_record = false;  // Like pyatv: a FLUSH after RECORD, before any audio
   bool sync_before_record = false;  // Like pyatv: the first sync packet comes before RECORD
   int lost_first_syncs = 0;         // The first sync packets after RECORD never arrive
@@ -53,6 +54,22 @@ static constexpr uint32_t SENDER_LATENCY = 77175;  // iOS; with the fixed 11025 
 static constexpr uint32_t RTP0 = 1000000;
 static const uint32_t SENDER_IP = ipv4(10, 0, 0, 2);
 
+/// Lets a test act as a controller (the Home app's tile) without the encrypted connection of a real one
+struct TestReceiver : Receiver {
+  using Receiver::Receiver;
+  mrp::NowPlaying now_playing() const { return this->now_playing_info_(); }
+  void press_play_pause() {
+    uint8_t message[32];
+    ProtoWriter w(message + 1, sizeof(message) - 1);
+    w.varint(1, mrp::MESSAGE_TYPE_SEND_COMMAND);
+    w.begin(6);
+    w.varint(1, mrp::COMMAND_TOGGLE_PLAY_PAUSE);
+    w.end();
+    message[0] = static_cast<uint8_t>(w.length());
+    CHECK(this->answer_controller_(this->connections_[1], 1, message, w.length() + 1, false));
+  }
+};
+
 struct Sim : Transport {
   explicit Sim(const Scenario &scenario)
       : sc(scenario), sink(SAMPLE_RATE / 2), receiver(make_config(scenario), crypto, *this, sink, &listener) {}
@@ -60,6 +77,14 @@ struct Sim : Transport {
   static ReceiverConfig make_config(const Scenario &scenario) {
     ReceiverConfig config;
     config.buffer_ms = scenario.buffer_ms;
+    if (scenario.controllers) {
+      config.airplay2 = true;
+      config.progress = true;
+      config.random = [](uint8_t *data, size_t length) {
+        for (size_t i = 0; i < length; i++)
+          data[i] = static_cast<uint8_t>(i + 1);
+      };
+    }
     return config;
   }
 
@@ -290,6 +315,8 @@ struct Sim : Transport {
         this->receiver.poll(this->now_us);
         if (seeked && this->resumed_us == 0 && this->listener.last_state() == SessionState::PLAYING)
           this->resumed_us = this->now_us;
+        if (this->on_poll)
+          this->on_poll(static_cast<double>(this->now_us - start) / 1e6);
       }
     }
   }
@@ -332,7 +359,8 @@ struct Sim : Transport {
   NoCrypto crypto;
   FakeSink sink;
   RecordingListener listener;
-  Receiver receiver;
+  TestReceiver receiver;
+  std::function<void(double)> on_poll;  // Called after every poll with the seconds since the start
   std::multimap<int64_t, std::function<void()>> events;
   int64_t now_us{1000000};
   int cseq{0};
@@ -364,7 +392,51 @@ struct Sim : Transport {
   double max_abs_error{0};
 };
 
+/// What controllers see and what their play/pause key does around a pause. The track starts at 2 s; the pause lasts
+/// from 8 s until the sound that arrives at 11.2 s is heard at 13.2 s.
+static void test_controllers(double press_at_s) {
+  Sim sim({.name = "controllers", .seek_at_s = 8, .silence_after_seek_s = 3, .controllers = true, .duration_s = 15});
+  bool started = false;
+  bool pressed = false;
+  sim.on_poll = [&](double t) {
+    if (t >= 2 && !started) {
+      started = true;
+      // Arrives a few milliseconds after the last poll
+      send_request(
+          sim.receiver, 0,
+          rtsp_request("SET_PARAMETER", ++sim.cseq, "Content-Type: text/parameters\r\n", "progress: 0/0/8820000\r\n"),
+          sim.now_us + 5000);
+    }
+    if (t >= press_at_s && !pressed) {
+      pressed = true;
+      sim.receiver.press_play_pause();
+    }
+    if (!started)
+      return;
+    const bool paused = sim.listener.last_state() == SessionState::PAUSED;
+    const double heard_s = static_cast<double>(sim.resumed_us - 1000000) / 1e6;
+    const double expected_s = paused ? 6 : t < 9 ? t - 2 : 6 + t - heard_s;
+    const mrp::NowPlaying now = sim.receiver.now_playing();
+    CHECK(now.duration_s == 200 && std::fabs(now.elapsed_s - expected_s) < 0.05);
+    if (paused && t < press_at_s)
+      CHECK(!now.playing);
+    // Pressed before the sound arrives, the key means play, and the controllers show that until the sound is heard
+    if (paused && pressed && press_at_s < 11)
+      CHECK(now.playing);
+    // Pressed while the sound is on its way, it means pause
+    if (paused && pressed && press_at_s > 11.5)
+      CHECK(!now.playing);
+  };
+  sim.run();
+  CHECK(sim.resumed_us > 13000000);
+  CHECK(sim.listener.commands.size() == 1);
+  CHECK(sim.listener.commands[0] ==
+        (press_at_s < 11 ? SenderCommand::SENDER_COMMAND_PLAY : SenderCommand::SENDER_COMMAND_PAUSE));
+}
+
 int main(int argc, char **argv) {
+  test_controllers(10);
+  test_controllers(12.5);
   const bool long_runs = argc > 1 && std::strcmp(argv[1], "--long") == 0;
   std::vector<Scenario> scenarios;
   scenarios.push_back({.name = "ideal network"});
